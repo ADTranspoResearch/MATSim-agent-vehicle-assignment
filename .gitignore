@@ -1,6 +1,14 @@
 # macOS local metadata
 .DS_Store
 
+# Source data, experiment artifacts and unpublished manuscript work stay local.
+# Existing tracked files are unchanged; releases use an explicit code allowlist.
+/data/
+/output/
+/Where_EV_adoption_and_transport_emissions_diverge__*/
+.env
+.env.*
+
 # Keep local MATSim and vehicle data directories, but do not upload data files.
 data/MATSim/**
 !data/MATSim/**/
@@ -24,6 +32,36 @@ data_post-processing/results/
 output/*.xml
 /output/batch_100/
 /output/batch_100_10seeds/
+/output/batch_100_2035_10seeds_v3/
+/output/batch_seed_emission_plots/
+/output/fsa_emission_matrix_*/
+/output/fsa_scenario_emission_maps/
+/output/fsa_scenario_ev_share_maps/
+/output/fsa_cross_emission_shares_*/
+/output/fsa_income_emission_reduction_*/
+/output/fsa_income_per_vehicle_reduction_*/
+/output/fsa_income_local_emissions_per_household_*/
+/output/fsa_population_local_emissions_per_household_*/
+/output/fsa_location_per_vehicle_reduction_*/
+/output/fsa_location_reduction_*/
+/output/team_results_report_*/
+/output/compare_2020_emissions_2035_bau_ev_share/
+/output/compare_2020_per_vehicle_2035_bau_ev_share/
+/output/compare_2035_bau_per_vehicle_ev_share/
+/output/compare_2035_bau_emissions_ev_share/
+/output/fsa_charging_station_analysis_2035_bau/
+/output/charging_home_location_electricity_*/
+/output/fsa_equity_2020_2035_bau/
+/output/fsa_home_location_emission_balance_*/
+/output/fsa_home_prefix_emissions_*/
+/output/fsa_emission_sources_*/
+/output/fsa_prefix_emission_sources_*/
+/output/fsa_neighborhood_emission_sources_*/
+/output/fsa_neighborhood_external_share_with_g0a_*/
+/output/fsa_co2_per_vehicle_*/
+/output/fsa_co2_per_non_ev_*/
+/output/ev_reallocation_*/
+/data/output/
 
 # Local independent Gompertz experiments (code, dependencies, tests, and results).
 /matsim_vehicle_type/fleet/gompertz.py

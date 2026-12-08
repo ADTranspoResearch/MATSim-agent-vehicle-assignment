@@ -75,11 +75,14 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(options.events.name, "output_events_100.xml.gz")
         self.assertEqual(options.vehicles.name, "output_allVehicles_with_events_100_ids.xml.gz")
         self.assertEqual(options.network.name, "QC_network_fixed_1022.xml")
-        self.assertEqual(options.output_dir.name, "batch_100_10seeds")
+        self.assertEqual(options.output_dir.name, "batch_100_2035_10seeds_v3")
+        self.assertEqual(options.scenarios, batch.DEFAULT_SCENARIOS)
+        self.assertNotIn("2020_REF", args.scenarios)
         output = io.StringIO()
         with redirect_stdout(output):
             self.assertEqual(cli.main(["--dry-run"]), 0)
-        self.assertIn("50 runs; no files created", output.getvalue())
+        self.assertIn("40 runs; no files created", output.getvalue())
+        self.assertNotIn("2020_REF/seed", output.getvalue())
         self.assertIn("2035_pol_align/seed10", output.getvalue())
         custom = cli.parser().parse_args(["--scenarios", "2035_bau", "--seeds", "8", "19"])
         self.assertEqual(custom.seeds, [8, 19])
@@ -431,7 +434,7 @@ class BatchTests(unittest.TestCase):
         options = batch.BatchOptions(output_dir=self.root)
         projection_name = "gompertz_projection.py"
 
-        def manifest(module_hash="model-v1", scipy_version="1.13.1", fit_end=2040):
+        def manifest(module_hash="model-v1", scipy_version="1.13.1", fit_end=2040, scenarios=None):
             def fake_identity(path):
                 return {"path": str(path), "sha256": module_hash if path.name == projection_name else "unchanged"}
 
@@ -441,16 +444,25 @@ class BatchTests(unittest.TestCase):
                 batch, "identity", side_effect=fake_identity
             ), patch.object(batch.importlib.metadata, "version", side_effect=lambda name: scipy_version if name == "scipy" else "unchanged"), patch.object(
                 batch, "GOMPERTZ_FIT_END_YEAR", fit_end
+            ), patch.object(
+                batch, "SCN_CONFIGS", deepcopy(batch.SCN_CONFIGS) if scenarios is None else scenarios
             ):
                 return batch.input_manifest(options)
 
         original = manifest()
-        self.assertEqual(original["schema_version"], 2)
+        self.assertEqual(original["schema_version"], 3)
+        self.assertEqual(original["fleet_control_basis"], "eligible_model_types")
+        self.assertFalse(any(Path(row["path"]).name == options.reference_shares.name for row in original["inputs"]))
         self.assertEqual(original["emission_aggregation"]["link_rows"], "full_network")
         self.assertEqual(original["prediction_model"], "all_prediction_gompertz")
         self.assertTrue(any(Path(row["path"]).name == projection_name for row in original["inputs"]))
         for changed in (manifest(module_hash="model-v2"), manifest(scipy_version="changed"), manifest(fit_end=2050)):
             self.assertNotEqual(batch.fingerprint(original), batch.fingerprint(changed))
+        for name, value in (("type", "ev_gompertz_scaled_projection"), ("target_source", "first_stage"),
+                            ("target_year", 2036), ("factor", 1.1), ("match_baseline_initial_slope", False)):
+            scenarios = deepcopy(batch.SCN_CONFIGS)
+            scenarios["acc_adopt"][name] = value
+            self.assertNotEqual(batch.fingerprint(original), batch.fingerprint(manifest(scenarios=scenarios)))
 
     def test_batch_audit_checks_actual_fit_years_and_scenario_model(self):
         initial = {"electric": .03, "ice_sedan": .4, "ice_suv": .5, "hev_sedan": .07}
@@ -466,10 +478,18 @@ class BatchTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "All-prediction"):
                     batch.validate_prediction_audit(damaged, scenario)
                 if scenario in ("acc_adopt", "del_adopt"):
-                    self.assertEqual(audit["scenario_fit"]["fit_years"], tuple(range(2025, 2041)))
+                    self.assertEqual(audit["scenario_fit"]["fit_years"], (2024, 2035))
                     damaged.attrs = deepcopy(prediction.attrs)
                     damaged.attrs["gompertz"]["scenario_factor"] = 1
-                    with self.assertRaisesRegex(ValueError, "scaled 2025-2040"):
+                    with self.assertRaisesRegex(ValueError, "two-anchor"):
+                        batch.validate_prediction_audit(damaged, scenario)
+                    damaged.attrs = deepcopy(prediction.attrs)
+                    damaged.attrs["gompertz"]["scenario_targets"][0]["source_share"] += .01
+                    with self.assertRaisesRegex(ValueError, "source_share"):
+                        batch.validate_prediction_audit(damaged, scenario)
+                    damaged.attrs = deepcopy(prediction.attrs)
+                    damaged.loc["electric", 2035] += .01
+                    with self.assertRaisesRegex(ValueError, "two-anchor constraint"):
                         batch.validate_prediction_audit(damaged, scenario)
         with self.assertRaisesRegex(ValueError, "All-prediction"):
             batch.validate_prediction_audit(pd.DataFrame(), "bau")
@@ -481,13 +501,21 @@ class BatchTests(unittest.TestCase):
         trends = dict(zip(batch.CATEGORIES, [0.920700542305875, 0.16091458341124212, 0.3708773794658104,
                                            -0.026202607002655524, 0.0677301410594064, -0.006932667569830103]))
         predictions = {}
-        for scenario, expected in (("bau", .81337), ("acc_adopt", .97630), ("del_adopt", .54254)):
+        for scenario, expected in (("bau", .81337), ("acc_adopt", .9760455), ("del_adopt", .6506970)):
             prediction = composition.predict_composition_trend(initial, trends, end_year=2041, scenario=scenario)
             batch.validate_prediction_audit(prediction, scenario)
             self.assertAlmostEqual(prediction.loc["electric", 2035], expected, delta=1e-5)
             predictions[scenario] = prediction
         for scenario in ("acc_adopt", "del_adopt"):
             pd.testing.assert_frame_equal(predictions[scenario].loc[:, :2024], predictions["bau"].loc[:, :2024])
+            audit = predictions[scenario].attrs["gompertz"]
+            self.assertAlmostEqual(audit["scenario_fit"]["initial_k"], audit["baseline_fit"]["k"], places=13)
+        accelerated = predictions["acc_adopt"]
+        delayed = predictions["del_adopt"]
+        self.assertAlmostEqual(accelerated.loc["electric", 2025], .2649419, places=6)
+        self.assertAlmostEqual(accelerated.loc["electric", 2030], .7562524, places=6)
+        self.assertAlmostEqual(delayed.loc["electric", 2025], .256614, places=5)
+        self.assertAlmostEqual(delayed.loc["electric", 2030], .518330, places=5)
 
     def test_distribution_diagnostics_store_fits_and_fallbacks(self):
         cache, population = self.root / "cache", self.root / "population"
@@ -501,12 +529,12 @@ class BatchTests(unittest.TestCase):
         options = batch.BatchOptions(population_dir=population)
         base = self.base(2)
         base["fsa"] = ["G1B", "G1C"]
-        controls = pd.DataFrame({"new": 1, "implied_exit": 1}, index=range(2021, 2041))
-        stock = pd.DataFrame({2035: {"electric": 6, "ice_sedan": 4}})
+        controls = pd.DataFrame({"new": 1, "implied_exit": 1, "fleet_size": 10}, index=range(2021, 2041))
+        stock = pd.DataFrame({y: {"electric": 3, "ice_sedan": 7} for y in range(2020, 2041)})
         with patch.object(batch, "PC_QC", ["G1B"]), patch.object(batch, "aggregate_history", return_value=(history, raw)), patch.object(
-            core, "read_vehicle_distribution", return_value={"G1B": {"electric": .3, "ice_sedan": .7}}
+            core, "read_vehicle_distribution", side_effect=AssertionError("REF input must not be read")
         ), patch.object(composition, "get_growth_trends", return_value={"electric": .25, "ice_sedan": .01}), patch.object(
-            batch, "project_fleet_controls", return_value=controls
+            batch, "eligible_fleet_controls", return_value=(controls, {"fleet_control_basis": "eligible_model_types"})
         ), patch.object(growth, "predict_fleet_over_time", return_value=stock):
             result = batch.build_distributions(options, base, cache, "key")
         diagnostics = json.loads((cache / "prediction_diagnostics.json").read_text())
@@ -516,8 +544,9 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(diagnostics["fits"][0]["baseline_fit"]["fit_years"], list(range(2021, 2041)))
         self.assertTrue(any(row["fsa"] == "G1C" for row in diagnostics["fallbacks"]))
         self.assertIn("G1C", result["2035_bau"]["fallback_reasons"])
+        self.assertNotIn("2020_REF", result)
 
-    def test_fifty_run_workflow_and_resume_after_link_file_damage(self):
+    def test_forty_run_workflow_and_resume_after_link_and_joint_file_damage(self):
         # Synthetic pipeline only: both Maven compilation and Java are mocked.
         options = batch.BatchOptions(output_dir=self.root / "batch", emission_module=self.root / "module")
         base = self.base(2)
@@ -544,36 +573,48 @@ class BatchTests(unittest.TestCase):
                 stream.write('<events><event type="warmEmissionEvent" vehicleId="0" linkId="L" CO2="1200"/>'
                              '<event type="coldEmissionEvent" vehicle="0" link="L" CO2="300"/></events>')
 
-        with patch.object(batch, "input_manifest", return_value={"schema_version": 2}), patch.object(
+        lookup = pd.DataFrame({"link_id": ["L", "empty"], "emission_fsa": ["G1C", "UNKNOWN"]})
+        with patch.object(batch, "input_manifest", return_value={"schema_version": 3}), patch.object(
             core, "load_script_module", return_value=ev
         ), patch.object(batch, "prepare_mobility", return_value=(base, set())), patch.object(
             batch, "build_distributions", return_value=distributions
-        ), patch.object(batch, "write_assigned_vehicles", side_effect=lambda source, target, frame: target.write_bytes(b"mocked vehicles")), patch.object(
+        ), patch.object(batch, "prepare_link_lookup", return_value=(lookup, {})), patch.object(
+            batch, "write_assigned_vehicles", side_effect=lambda source, target, frame: target.write_bytes(b"mocked vehicles")
+        ), patch.object(
             batch, "maven_command", return_value="mvn"
         ), patch.object(batch, "run_logged", side_effect=compile_fixture) as compile_run, patch.object(
             batch, "write_emission_config", side_effect=config_fixture
         ), patch.object(batch, "run_emission", side_effect=emission_fixture) as emission_run:
             batch.run_batch(options)
-            self.assertEqual(emission_run.call_count, 50)
+            self.assertEqual(emission_run.call_count, 40)
             self.assertEqual(compile_run.call_count, 1)
             statistics = pd.read_csv(options.output_dir / "fsa_results_seed_statistics.csv")
             self.assertTrue(statistics.seed_count.eq(10).all())
             totals = pd.read_csv(options.output_dir / "all_fsa_totals_by_seed.csv")
-            self.assertEqual(len(totals), 50)
+            self.assertEqual(len(totals), 40)
             self.assertTrue(totals.total_distance_km_per_day.eq(1).all())
             status = json.loads((options.output_dir / "batch_status.json").read_text())
             self.assertEqual(status["state"], "complete")
-            self.assertEqual(len(status["completed"]), 50)
+            self.assertEqual(len(status["completed"]), 40)
+            self.assertFalse((options.output_dir / "2020_REF").exists())
+            local_stats = pd.read_csv(options.output_dir / "location_fsa_results_seed_statistics.csv")
+            self.assertTrue(local_stats.seed_count.eq(10).all())
+            joint_stats = pd.read_parquet(options.output_dir / "home_location_co2_seed_statistics.parquet")
+            self.assertTrue(joint_stats.seed_count.eq(10).all())
             self.assertFalse(list(options.output_dir.glob("*/seed*/emission/emission.events.offline.xml.gz")))
             batch.run_batch(options)
-            self.assertEqual(emission_run.call_count, 50)
-            directory = options.output_dir / "2020_REF/seed1"
+            self.assertEqual(emission_run.call_count, 40)
+            directory = options.output_dir / "2035_bau/seed1"
             (directory / "link_results.parquet").write_bytes(b"corrupted parquet")
             batch.run_batch(options)
-            self.assertEqual(emission_run.call_count, 51)
+            self.assertEqual(emission_run.call_count, 41)
             self.assertEqual(compile_run.call_count, 1)
             self.assertIsNotNone(batch.completed_stage(directory / "summary.done.json",
-                batch.fingerprint({"inputs": batch.fingerprint({"schema_version": 2}), "scenario": "2020_REF", "seed": 1})))
+                batch.fingerprint({"inputs": batch.fingerprint({"schema_version": 3}), "scenario": "2035_bau", "seed": 1})))
+            (directory / "home_location_co2.parquet").write_bytes(b"corrupted joint parquet")
+            batch.run_batch(options)
+            self.assertEqual(emission_run.call_count, 42)
+            self.assertEqual(compile_run.call_count, 1)
 
     def test_fleet_no_output_mode_preserves_stock_calculations(self):
         historic = [pd.DataFrame({"AnneeSAAQ": [2020, 2020], "vehicle_type": ["electric", "ice_sedan"], "count": [1, 9]})]

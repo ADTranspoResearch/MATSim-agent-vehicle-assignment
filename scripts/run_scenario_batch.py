@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the 100% MATSim daily FSA experiment matrix (50 runs by default)."""
+"""Run the 100% MATSim daily FSA experiment matrix (40 future runs by default)."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import re
 import sys
 
 import _setup_path  # noqa: F401
+from matsim_vehicle_type.batch_defaults import DEFAULT_OUTPUT, DEFAULT_SCENARIOS, DEFAULT_SEEDS, SCENARIOS
 
 
 def parser():
@@ -26,13 +27,13 @@ def parser():
         "reference-shares": "data/vehicles/fsa_vehicle_share_2020.parquet",
         "bev-shares": "data_post-processing/results/battery_electric_vehicle_type_share_quebec.csv",
         "emission-module": "matsim-emissions",
-        "output-dir": "output/batch_100_10seeds",
+        "output-dir": DEFAULT_OUTPUT,
     }
     for name, default in paths.items():
         result.add_argument(f"--{name}", type=Path, default=root / default)
-    result.add_argument("--scenarios", nargs="+", choices=["2020_REF", "2035_bau", "2035_acc_adopt", "2035_del_adopt", "2035_pol_align"],
-                        default=["2020_REF", "2035_bau", "2035_acc_adopt", "2035_del_adopt", "2035_pol_align"])
-    result.add_argument("--seeds", nargs="+", type=int, default=list(range(1, 11)))
+    result.add_argument("--scenarios", nargs="+", choices=SCENARIOS, default=list(DEFAULT_SCENARIOS),
+                        help="Default: four 2035 scenarios; 2020_REF is opt-in")
+    result.add_argument("--seeds", nargs="+", type=int, default=list(DEFAULT_SEEDS))
     result.add_argument("--stage", choices=["all", "prepare", "assign", "summarize"], default="all",
                         help="prepare: cache inputs; assign: also write vehicles; summarize: use existing emission dumps")
     result.add_argument("--coordinates-crs", default="EPSG:32187")

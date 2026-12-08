@@ -7,14 +7,25 @@ variables.
 
 `scripts/run_scenario_batch.py` prepares the 100% inputs, assigns vehicle types,
 runs the offline emission module, and exports daily FSA CO2/electricity totals
-and per-EV metrics for 2020 REF plus four 2035 scenarios, seeds 1–10 (50 runs).
+and per-EV metrics for four 2035 scenarios, seeds 1–10 (40 runs by default).
+2020 REF is available only when explicitly selected.
 Each run also saves vehicle-level warm/cold/total CO2, daily distance and
 electricity, and full-network link-level warm/cold/total CO2 in compressed
-Parquet tables. Defaults use the 100% events/vehicles, the corrected network,
-and the current All-prediction Gompertz model. Outputs go to
-`output/batch_100_10seeds/`. It supports
+Parquet tables. Each run also saves emission-location FSA totals and a full
+home-FSA → location-FSA CO2 table, including zero combinations and UNKNOWN.
+Defaults use the 100% events/vehicles, the corrected network,
+and All-prediction Gompertz for BAU. Accelerated/delayed adoption uses two
+Gompertz anchors: BAU in 2024 and the fitted 2035 BAU share times 1.20/0.80.
+Both paths start at the BAU slope when feasible. Their Gompertz rates vary
+linearly through 2035, rising in the accelerated scenario and falling in the
+delayed scenario. Population/ownership calibration now uses eligible modeled
+vehicle and entrant counts, matching the latest city stock model. The MATSim
+vehicle inventory and retirement rules are preserved.
+Outputs go to
+`output/batch_100_2035_10seeds_v3/` (schema 3). It supports
 staged execution and resuming, and computes replicate means and sample standard
-deviations. The batch and its tests have **not been run** as part of this change.
+deviations. The Python model/batch regression tests are exercised with fixtures;
+the full MATSim/emissions batch has **not been run** as part of this change.
 See [the batch usage guide](docs/scenario_batch_zh.md) and `requirements-batch.txt`.
 
   

@@ -299,7 +299,7 @@ def _fit_ev_gompertz_fixed_bounds(
     upper: float = 1.0,
     fit_years: tuple[int, int] = (2020, 2035),
     base_year: int = 2020,
-) -> tuple[float, float, float, int]:
+) -> tuple[float, float, float, float, int]:
     """
     Fits EV share with a Gompertz curve:
 
@@ -431,6 +431,9 @@ def apply_ev_gompertz_scenario_from_scaled_target(
     lower: float = 0.0,
     ceiling: float = 1.0,
     min_target_delta: float = 1e-9,
+    *,
+    first_stage_df: pd.DataFrame = None,
+    match_baseline_initial_slope: bool = False,
 ) -> pd.DataFrame:
     """
     Keep years <= anchor_year unchanged.
@@ -441,26 +444,49 @@ def apply_ev_gompertz_scenario_from_scaled_target(
 
     using:
         anchor_year EV share from baseline
-        target_year EV share * target_factor from baseline
+        target_year EV share * target_factor from first_stage_df when supplied,
+        otherwise from baseline (the legacy calling convention)
+
+    With match_baseline_initial_slope, vary the Gompertz rate linearly from the
+    baseline rate to reach the target. If needed, limit the initial rate so the
+    final rate stays nonnegative. Continue at the final rate after the target.
 
     Other vehicle types keep their baseline relative proportions and are
     rescaled to sum with EV share to 1.
     """
+    from copy import deepcopy
+
+    if not isfinite(target_factor) or target_factor <= 0:
+        raise ValueError("The target scaling factor must be positive and finite.")
+    if not isinstance(anchor_year, int) or not isinstance(target_year, int) or target_year <= anchor_year:
+        raise ValueError("The integer target year must follow the anchor year.")
+    if not isfinite(min_target_delta) or min_target_delta <= 0:
+        raise ValueError("The minimum target increment must be positive and finite.")
+    if not isfinite(lower) or not isfinite(ceiling) or not 0 <= lower < ceiling <= 1:
+        raise ValueError("Gompertz bounds must satisfy 0 <= lower < ceiling <= 1.")
     if ev_type not in df.index:
         raise ValueError(f"{ev_type!r} is missing from composition df.")
 
     if anchor_year not in df.columns:
         raise ValueError(f"Anchor year {anchor_year} is missing from df.")
 
-    if target_year not in df.columns:
-        raise ValueError(f"Target year {target_year} is missing from df.")
+    source = df if first_stage_df is None else first_stage_df
+    source_name = "baseline" if first_stage_df is None else "first_stage"
+    if ev_type not in source.index or target_year not in source.columns:
+        raise ValueError(f"Missing {ev_type} target for {target_year} in {source_name}.")
 
     scenario_df = df.copy()
+    scenario_df.attrs = deepcopy(df.attrs)
 
     y_anchor = _clip_share(df.loc[ev_type, anchor_year])
-    y_target_old = _clip_share(df.loc[ev_type, target_year])
-    y_target = y_target_old * target_factor
-    y_target = min(y_target, ceiling - 1e-9)
+    source_share = float(source.loc[ev_type, target_year])
+    if not isfinite(source_share) or not 0 <= source_share <= 1:
+        raise ValueError("The source target share must be finite and in [0, 1].")
+    # Keep clipping at exact 0/1 compatible with old baseline-source callers.
+    y_target_old = _clip_share(source_share) if first_stage_df is None else source_share
+    scaled_target = y_target_old * target_factor
+    bounded_target = min(scaled_target, ceiling - 1e-9)
+    y_target = bounded_target
 
     if y_target <= y_anchor:
         adjusted_target = min(y_anchor + min_target_delta, ceiling - 1e-9)
@@ -486,17 +512,36 @@ def apply_ev_gompertz_scenario_from_scaled_target(
         fit_years=(anchor_year, target_year),
         base_year=anchor_year,
     )
+    years_to_target = target_year - anchor_year
+    initial_k = k
+    if match_baseline_initial_slope:
+        baseline_fit = df.attrs.get("gompertz", {}).get("baseline_fit")
+        if baseline_fit and lower == 0 and upper == 1:
+            baseline_k = baseline_fit["k"]
+        else:
+            _, _, _, baseline_k, _ = _fit_ev_gompertz_fixed_bounds(
+                {anchor_year: y_anchor, target_year: df.loc[ev_type, target_year]},
+                lower=lower, upper=upper, fit_years=(anchor_year, target_year), base_year=anchor_year,
+            )
+        # The terminal rate is 2*k - initial_k, so this also permits a
+        # slowdown below the baseline without reversing adoption.
+        initial_k = min(2 * k, max(0.0, baseline_k))
 
     for year in scenario_df.columns:
         if year <= anchor_year:
             continue
 
         t = year - base_year
-        ev_target = lower + (upper - lower) * exp(-a * exp(-k * t))
+        progress = k * t
+        if match_baseline_initial_slope:
+            ramp_time = min(t, years_to_target)
+            rate_difference = k - initial_k
+            progress = ramp_time * (initial_k + rate_difference * ramp_time / years_to_target)
+            progress += (t - ramp_time) * (k + rate_difference)
+        ev_target = lower + (upper - lower) * exp(-a * exp(-progress))
         ev_target = _clip_share(ev_target)
 
-        ev_old = _clip_share(df.loc[ev_type, year])
-        non_ev_old_total = 1 - ev_old
+        non_ev_old_total = df.loc[df.index != ev_type, year].sum()
         non_ev_new_total = 1 - ev_target
 
         if non_ev_old_total <= 0:
@@ -510,6 +555,28 @@ def apply_ev_gompertz_scenario_from_scaled_target(
             else:
                 scenario_df.loc[vehicle_type, year] = df.loc[vehicle_type, year] * scale
 
+    target_record = {
+        "year": target_year, "target_source": source_name, "source_share": source_share,
+        "scaled_target_share": scaled_target, "target_share": y_target,
+        "clipped": bounded_target != scaled_target, "monotonic_adjusted": y_target != bounded_target,
+    }
+    if first_stage_df is not None:
+        target_record["first_stage_share"] = source_share
+    scenario_df.attrs.setdefault("gompertz", {}).update({
+        "scenario_model": "two_anchor_gompertz", "scenario_factor": float(target_factor),
+        "scenario_target_source": source_name,
+        "scenario_fit": {
+            "anchor_year": anchor_year, "anchor_share": y_anchor,
+            "target_year": target_year, "target_share": y_target,
+            "fit_years": (anchor_year, target_year), "base_year": base_year,
+            "lower": lower, "upper": upper, "a": a, "k": k,
+        },
+        "scenario_targets": [target_record],
+        "clipped_target_count": int(target_record["clipped"]),
+        "monotonic_adjusted_target_count": int(target_record["monotonic_adjusted"]),
+    })
+    if match_baseline_initial_slope:
+        scenario_df.attrs["gompertz"]["scenario_fit"]["initial_k"] = initial_k
     return scenario_df
 
 
@@ -623,6 +690,7 @@ def apply_ev_gompertz_scenario_from_scaled_predictions(
     result.loc[:, result.columns <= anchor_year] = baseline_df.loc[:, baseline_df.columns <= anchor_year]
     result.attrs = deepcopy(baseline_df.attrs)
     result.attrs.setdefault("gompertz", {}).update({
+        "scenario_model": "all_prediction_gompertz",
         "scenario_factor": float(factor), "scenario_fit": fit.to_dict(),
         "scenario_targets": target_records,
         "clipped_target_count": sum(row["clipped"] for row in target_records),
@@ -654,12 +722,17 @@ def predict_composition_trend(
         raise ValueError("The output interval must contain integer forecast years.")
     if "electric" not in initial_composition:
         raise ValueError("All-prediction Gompertz requires an observed EV initial share.")
-    raw = project_composition_first_stage(
-        initial_composition, average_growth, start_year, max(end_year, gompertz_fit_end_year + 1)
-    )
+    scenario = SCN_CASE if scenario is None else scenario
+    cfg = SCN_CONFIGS.get(scenario, {})
+    projection_end = max(end_year, gompertz_fit_end_year + 1)
+    if cfg.get("type") in {"ev_gompertz_scaled_target", "ev_logit_scaled_target"}:
+        anchor_year, target_year = cfg.get("anchor_year", 2024), cfg.get("target_year", 2035)
+        if not isinstance(anchor_year, int) or not isinstance(target_year, int) or target_year <= anchor_year:
+            raise ValueError("The integer target year must follow the anchor year.")
+        projection_end = max(projection_end, target_year + 1)
+    raw = project_composition_first_stage(initial_composition, average_growth, start_year, projection_end)
     df = refit_ev_with_all_predictions(initial_composition, raw, gompertz_fit_end_year)
 
-    scenario = SCN_CASE if scenario is None else scenario
     df.attrs["gompertz"]["scenario"] = scenario
     if scenario in SCN_CONFIGS:
         cfg = SCN_CONFIGS[scenario]
@@ -669,12 +742,16 @@ def predict_composition_trend(
                 fit_end_year=gompertz_fit_end_year, ceiling=cfg.get("ceiling", 1.0),
             )
         elif cfg["type"] in {"ev_gompertz_scaled_target", "ev_logit_scaled_target"}:
-            # Compatibility for saved configurations and the GUI helper.
+            target_source = cfg.get("target_source", "baseline")
+            if target_source not in {"baseline", "first_stage"}:
+                raise ValueError(f"Unsupported Gompertz target source: {target_source}")
             df = apply_ev_gompertz_scenario_from_scaled_target(
                 df, ev_type="electric", anchor_year=cfg.get("anchor_year", 2024),
                 target_year=cfg.get("target_year", 2035), target_factor=cfg.get("factor", 1.25),
                 lower=cfg.get("lower", 0.0), ceiling=cfg.get("ceiling", 1.0),
                 min_target_delta=cfg.get("min_target_delta", 1e-9),
+                first_stage_df=raw if target_source == "first_stage" else None,
+                match_baseline_initial_slope=cfg.get("match_baseline_initial_slope", False),
             )
         elif cfg["type"] != "none":
             for year in df.columns:

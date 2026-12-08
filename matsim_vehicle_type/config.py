@@ -33,18 +33,24 @@ SCN_CONFIGS = {
         "file_prefix": "target"
     },
     "acc_adopt": {
-        "type": "ev_gompertz_scaled_projection",
+        "type": "ev_gompertz_scaled_target",
         "anchor_year": 2024,
-        "factor": 1.25,
+        "target_year": 2035,
+        "target_source": "baseline",
+        "factor": 1.20,
         "ceiling": 1.0,
-        "file_prefix": "ev2035_25higher",
+        "match_baseline_initial_slope": True,
+        "file_prefix": "ev2035_20higher",
     },
     "del_adopt": {
-        "type": "ev_gompertz_scaled_projection",
+        "type": "ev_gompertz_scaled_target",
         "anchor_year": 2024,
-        "factor": 0.75,
+        "target_year": 2035,
+        "target_source": "baseline",
+        "factor": 0.80,
         "ceiling": 1.0,
-        "file_prefix": "ev2035_25lower",
+        "match_baseline_initial_slope": True,
+        "file_prefix": "ev2035_20lower",
     }
 }
 

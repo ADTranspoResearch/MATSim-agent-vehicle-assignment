@@ -36,11 +36,14 @@ import pandas as pd
 from matsim_vehicle_type.config import PC_QC, SCN_CONFIGS
 from matsim_vehicle_type.fleet import composition, growth
 from matsim_vehicle_type.fleet.main import project_fleet_controls
+from matsim_vehicle_type.batch_defaults import DEFAULT_OUTPUT, DEFAULT_SCENARIOS, DEFAULT_SEEDS, SCENARIOS
+from matsim_vehicle_type.spatial_emissions import (
+    CO2_COLUMNS, aggregate_spatial_replicates, daily_spatial_results, locate_link_midpoints,
+)
 from platform_gui import core
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SCENARIOS = ("2020_REF", "2035_bau", "2035_acc_adopt", "2035_del_adopt", "2035_pol_align")
 CATEGORIES = ("electric", "hev_sedan", "hev_suv", "ice_sedan", "ice_suv", "ice_van/pickup")
 FSA_PATTERN = re.compile(r"^[A-Z][0-9][A-Z]$")
 METRICS = (
@@ -48,11 +51,10 @@ METRICS = (
     "co2_kg_per_ev_per_day", "total_electricity_kwh_per_day", "electricity_kwh_per_ev_per_day",
     "total_distance_km_per_day",
 )
-DEFAULT_SEEDS = tuple(range(1, 11))
 PREDICTION_MODEL = "all_prediction_gompertz"
 GOMPERTZ_FIT_END_YEAR = 2040
-SCHEMA_VERSION = 2
-CO2_COLUMNS = ("warm_co2_kg_per_day", "cold_co2_kg_per_day", "co2_kg_per_day")
+SCHEMA_VERSION = 3
+FLEET_CONTROL_BASIS = "eligible_model_types"
 
 
 @dataclass
@@ -67,8 +69,8 @@ class BatchOptions:
     reference_shares: Path = ROOT / "data/vehicles/fsa_vehicle_share_2020.parquet"
     bev_shares: Path = ROOT / "data_post-processing/results/battery_electric_vehicle_type_share_quebec.csv"
     emission_module: Path = ROOT / "matsim-emissions"
-    output_dir: Path = ROOT / "output/batch_100_10seeds"
-    scenarios: tuple[str, ...] = SCENARIOS
+    output_dir: Path = ROOT / DEFAULT_OUTPUT
+    scenarios: tuple[str, ...] = DEFAULT_SCENARIOS
     seeds: tuple[int, ...] = DEFAULT_SEEDS
     coordinates_crs: str = "EPSG:32187"
     resume: bool = True
@@ -93,6 +95,7 @@ class EmissionSummary:
     vehicle_grams: dict[str, list[float]]
     link_grams: dict[str, list[float]]
     counts: dict[str, int]
+    joint_grams: dict[tuple[str, str], list[float]] | None = None
 
 
 def log(message: str) -> None:
@@ -310,6 +313,22 @@ def prepare_mobility(options: BatchOptions, cache: Path, key: str, lengths: dict
     return frame, buses
 
 
+def prepare_link_lookup(options: BatchOptions, cache: Path, key: str, links: set[str]):
+    path, diagnostic = cache / "link_fsa_lookup.parquet", cache / "link_lookup_diagnostics.json"
+    marker = cache / "link_lookup.done.json"
+    if completed_stage(marker, key, options.resume):
+        lookup, report = pd.read_parquet(path), json.loads(diagnostic.read_text())
+    else:
+        log("Assigning network link midpoints to geographic FSAs")
+        lookup, report = locate_link_midpoints(options.network, options.fsa_shapes, options.coordinates_crs, PC_QC)
+        write_frame(path, lookup)
+        write_json(diagnostic, report)
+        save_stage(marker, key, [path, diagnostic])
+    if not lookup.link_id.is_unique or set(lookup.link_id) != links or lookup.emission_fsa.isna().any():
+        raise ValueError("Invalid or incompatible link/FSA lookup")
+    return lookup, report
+
+
 def aggregate_history(options: BatchOptions, fsas: set[str], cache: Path, key: str):
     counts_path, totals_path = cache / "historical_counts.parquet", cache / "historical_raw_totals.parquet"
     marker = cache / "history.done.json"
@@ -331,8 +350,9 @@ def aggregate_history(options: BatchOptions, fsas: set[str], cache: Path, key: s
             for subset, counter in ((chunk, raw_size), (chunk.loc[chunk.Entrant.eq(1)], raw_new),
                                     (chunk.loc[chunk.Sortant.eq(1)], raw_exit)):
                 counter.update(subset.groupby("RTA").size().to_dict())
-            # Same eligible types as composition.historic_fleet_composition;
-            # fleet-size controls deliberately retain all raw personal records.
+            # Same eligible types as composition.historic_fleet_composition.
+            # Raw personal totals are retained for scope diagnostics only;
+            # forecast calibration uses eligible fleet and entrant counts.
             eligible = chunk.loc[~chunk.vehicle_type.isin(["unknown", "other", "hev_van/pickup"])]
             for subset, counter in ((eligible, fleet), (eligible.loc[eligible.Entrant.eq(1)], entrants)):
                 counter.update(subset.groupby(["RTA", "vehicle_type"]).size().to_dict())
@@ -373,12 +393,74 @@ def validate_prediction_audit(prediction: pd.DataFrame, scenario: str) -> dict:
     fits = [baseline]
     if scenario in ("acc_adopt", "del_adopt"):
         fitted = audit.get("scenario_fit") or {}
-        years = list(range(2025, GOMPERTZ_FIT_END_YEAR + 1))
-        factor = 1.25 if scenario == "acc_adopt" else 0.75
-        if (audit.get("scenario_factor") != factor or fitted.get("anchor_year") != 2024
-                or list(fitted.get("fit_years", [])) != years
-                or [row["year"] for row in audit.get("scenario_targets", [])] != years):
-            raise ValueError(f"{scenario} must fit all scaled 2025-2040 targets from the BAU 2024 anchor")
+        cfg = SCN_CONFIGS[scenario]
+        anchor_year, factor = cfg.get("anchor_year", 2024), cfg["factor"]
+        if cfg["type"] == "ev_gompertz_scaled_projection":
+            years = list(range(anchor_year + 1, GOMPERTZ_FIT_END_YEAR + 1))
+            if (audit.get("scenario_factor") != factor or fitted.get("anchor_year") != anchor_year
+                    or list(fitted.get("fit_years", [])) != years
+                    or [row["year"] for row in audit.get("scenario_targets", [])] != years):
+                raise ValueError(f"{scenario} must fit all scaled 2025-2040 targets from the BAU 2024 anchor")
+        else:
+            target_year = cfg.get("target_year", 2035)
+            source = cfg.get("target_source", "baseline")
+            targets = audit.get("scenario_targets", [])
+            if (audit.get("scenario_model") != "two_anchor_gompertz"
+                    or audit.get("scenario_factor") != factor
+                    or audit.get("scenario_target_source") != source
+                    or fitted.get("anchor_year") != anchor_year
+                    or fitted.get("target_year") != target_year
+                    or list(fitted.get("fit_years", [])) != [anchor_year, target_year]
+                    or fitted.get("lower") != 0 or fitted.get("upper") != cfg.get("ceiling", 1)
+                    or len(targets) != 1 or targets[0].get("year") != target_year
+                    or targets[0].get("target_source") != source):
+                raise ValueError(f"{scenario} must use the configured two-anchor Gompertz model")
+            def bau_at(year):
+                return math.exp(-baseline["a"] * math.exp(-baseline["k"] * (year - baseline["anchor_year"])))
+
+            anchor = bau_at(anchor_year)
+            reference = (next(row["target_share"] for row in audit["baseline_targets"] if row["year"] == target_year)
+                         if source == "first_stage" else bau_at(target_year))
+            scaled = factor * reference
+            bounded = min(scaled, cfg.get("ceiling", 1) - 1e-9)
+            target = min(anchor + cfg.get("min_target_delta", 1e-9), cfg.get("ceiling", 1) - 1e-9) if bounded <= anchor else bounded
+            record = targets[0]
+            expected = {"anchor_share": anchor, "target_share": target}
+            if cfg.get("match_baseline_initial_slope", False):
+                expected["initial_k"] = min(2 * float(fitted.get("k", math.nan)), baseline["k"])
+            for name, value in expected.items():
+                if not math.isclose(float(fitted.get(name, math.nan)), value, abs_tol=1e-12, rel_tol=1e-12):
+                    raise ValueError(f"Invalid two-anchor {name} for {scenario}")
+            for name, value in (("source_share", reference), ("scaled_target_share", scaled), ("target_share", target)):
+                if not math.isclose(float(record.get(name, math.nan)), value, abs_tol=1e-12, rel_tol=1e-12):
+                    raise ValueError(f"Invalid two-anchor target record: {name}")
+            if source == "first_stage" and not math.isclose(record.get("first_stage_share", math.nan), reference, abs_tol=1e-12):
+                raise ValueError("The two-anchor target must come from the first-stage projection")
+            if (record.get("clipped") != (bounded != scaled)
+                    or record.get("monotonic_adjusted") != (target != bounded)
+                    or audit.get("clipped_target_count") != int(bounded != scaled)
+                    or audit.get("monotonic_adjusted_target_count") != int(target != bounded)):
+                raise ValueError("Invalid two-anchor boundary-adjustment audit")
+            for year, value in ((anchor_year, anchor), (target_year, target)):
+                if ("electric" not in prediction.index or year not in prediction.columns
+                        or not math.isclose(float(prediction.loc["electric", year]), value, abs_tol=1e-12, rel_tol=1e-12)):
+                    raise ValueError(f"Predicted EV share misses the two-anchor constraint in {year}")
+            # Check actual intermediate values as well as the two endpoints:
+            # an old constant-rate path can otherwise pass endpoint checks.
+            for year in prediction.columns:
+                if year <= anchor_year:
+                    expected_value = bau_at(year)
+                else:
+                    t, duration = year-anchor_year, target_year-anchor_year
+                    progress = fitted["k"] * t
+                    if cfg.get("match_baseline_initial_slope", False):
+                        ramp = min(t, duration)
+                        initial_k = expected["initial_k"]
+                        difference = fitted["k"]-initial_k
+                        progress = ramp*(initial_k+difference*ramp/duration)+(t-ramp)*(fitted["k"]+difference)
+                    expected_value = min(max(math.exp(-fitted["a"]*math.exp(-progress)), 1e-9), 1-1e-9)
+                if not math.isclose(float(prediction.loc["electric", year]), expected_value, rel_tol=1e-12, abs_tol=1e-12):
+                    raise ValueError(f"Invalid smooth two-anchor EV path in {year} for {scenario}")
         fits.append(fitted)
     for fit in fits:
         if any(not math.isfinite(float(fit.get(name, math.nan))) or float(fit[name]) <= 0 for name in ("a", "k")):
@@ -388,26 +470,75 @@ def validate_prediction_audit(prediction: pd.DataFrame, scenario: str) -> dict:
     return deepcopy(audit)
 
 
+def eligible_fleet_controls(history: pd.DataFrame, population: pd.DataFrame):
+    """Use the exact eligible-count calibration of the latest city stock model."""
+    annual = history.groupby("year", as_index=False)[["fleet_count", "entrant_count"]].sum()
+    sizes = annual.rename(columns={"fleet_count": "size", "entrant_count": "new"})
+    controls = project_fleet_controls(sizes, population)
+    years = list(range(2021, 2041))
+    if not set(years).issubset(controls.index):
+        raise ValueError("Population controls do not cover 2021-2040")
+    if not np.isfinite(controls.loc[years, ["fleet_size", "new", "implied_exit"]]).all().all():
+        raise ValueError("Non-finite fleet controls")
+    if controls.loc[years, ["fleet_size", "new", "implied_exit"]].lt(0).any().any():
+        raise ValueError("Negative eligible fleet, entrants or implied exits")
+    observed = controls.loc[controls.index.isin(range(2013, 2021))]
+    return controls, {"fleet_control_basis": FLEET_CONTROL_BASIS,
+        "calibration_years": observed.index.astype(int).tolist(),
+        "vehicles_per_person": float(observed.veh_per_pers.mean()),
+        "entrants_per_person": float(observed.new_per_pers.mean())}
+
+
+def validate_stock_controls(stock, controls, mix, history):
+    years = list(range(2021, 2041))
+    if not set([2020, *years]).issubset(stock.columns):
+        raise ValueError("Stock does not cover 2020-2040")
+    if not np.isfinite(stock.to_numpy()).all() or stock.lt(0).any().any():
+        raise ValueError("Invalid or negative vehicle stock")
+    start = history.loc[history.year.eq(2020)].set_index("vehicle_type").fleet_count.reindex(stock.index, fill_value=0)
+    np.testing.assert_allclose(stock[2020], start, rtol=0, atol=1e-6)
+    np.testing.assert_allclose(stock[years].sum(), controls.loc[years, "fleet_size"], rtol=0, atol=1e-6)
+    opening = stock[[y-1 for y in years]].set_axis(years, axis=1)
+    additions = mix[years].reindex(stock.index).mul(controls.loc[years, "new"], axis=1)
+    exits = opening + additions - stock[years]
+    if not np.isfinite(exits.to_numpy()).all() or exits.lt(-1e-7).any().any() or (exits-opening).gt(1e-7).any().any():
+        raise ValueError("Invalid retirements or retirement exceeds available stock")
+    np.testing.assert_allclose(exits.sum(), controls.loc[years, "implied_exit"], rtol=0, atol=1e-6)
+    return {"stock_conservation_passed": True,
+        "max_total_stock_control_residual": float((stock[years].sum()-controls.loc[years, "fleet_size"]).abs().max())}
+
+
 def build_distributions(options: BatchOptions, base: pd.DataFrame, cache: Path, key: str):
     output, marker = cache / "distributions.json", cache / "distributions.done.json"
-    if completed_stage(marker, key, options.resume):
+    distribution_key = fingerprint({"inputs": key, "scenarios": list(options.scenarios)})
+    if completed_stage(marker, distribution_key, options.resume):
         return json.loads(output.read_text(encoding="utf-8"))
     fsas = set(PC_QC) | {f for f in base.fsa.unique() if valid_fsa(f)}
     counts, raw_totals = aggregate_history(options, fsas, cache, key)
-    reference = core.read_vehicle_distribution(options.reference_shares)
-    result = {label: {"shares": {}, "fleet_sizes": {}, "fallback_reasons": {}} for label in SCENARIOS}
+    include_ref = "2020_REF" in options.scenarios
+    reference = core.read_vehicle_distribution(options.reference_shares) if include_ref else {}
+    result = {label: {"shares": {}, "fleet_sizes": {}, "fallback_reasons": {}} for label in options.scenarios}
+    future_labels = [label for label in options.scenarios if label != "2020_REF"]
+    annual = counts.groupby(["fsa", "year"], as_index=False)[["fleet_count", "entrant_count"]].sum()
+    scope = raw_totals.merge(annual, on=["fsa", "year"], how="outer", validate="one_to_one")
+    scope["excluded_fleet_count"] = scope["size"]-scope.fleet_count.fillna(0)
+    scope["excluded_entrant_count"] = scope["new"]-scope.entrant_count.fillna(0)
+    scope_path = cache / "history_scope_diagnostics.csv"
+    write_frame(scope_path, scope)
     diagnostics, fits = [], []
     for fsa in sorted(fsas):
         history = counts.loc[counts.fsa.eq(fsa)]
         ref_size = float(history.loc[history.year.eq(2020), "fleet_count"].sum())
-        if fsa in reference:
+        if include_ref and fsa in reference:
             try:
                 result["2020_REF"]["shares"][fsa] = checked_shares(dict(reference[fsa]))
                 result["2020_REF"]["fleet_sizes"][fsa] = ref_size
             except ValueError as error:
                 result["2020_REF"]["fallback_reasons"][fsa] = str(error)
-        else:
+        elif include_ref:
             result["2020_REF"]["fallback_reasons"][fsa] = "No 2020 historical share row"
+        if not future_labels:
+            continue
         try:
             if set(history.year.unique()) != set(range(2013, 2021)):
                 raise ValueError("Incomplete 2013-2020 fleet history")
@@ -423,18 +554,13 @@ def build_distributions(options: BatchOptions, base: pd.DataFrame, cache: Path, 
             population = pd.read_csv(population_path, thousands=",").set_index("year")
             if population.index.has_duplicates or not np.isfinite(population.persons).all() or population.persons.le(0).any():
                 raise ValueError("Invalid or duplicate population observations")
-            fleet_size = raw_totals.loc[raw_totals.fsa.eq(fsa)].drop(columns="fsa")
-            controls = project_fleet_controls(fleet_size, population)
-            if not set(range(2021, 2041)).issubset(controls.index):
-                raise ValueError("Population controls do not cover 2021-2040")
-            if not np.isfinite(controls.loc[2021:2040, ["new", "implied_exit"]]).all().all():
-                raise ValueError("Non-finite fleet controls")
+            controls, calibration = eligible_fleet_controls(history, population)
         except (ValueError, KeyError, OSError, ZeroDivisionError) as error:
-            for label in SCENARIOS[1:]:
+            for label in future_labels:
                 result[label]["fallback_reasons"][fsa] = str(error)
             diagnostics.append({"fsa": fsa, "scenario": "all_future", "reason": str(error)})
             continue
-        for label in SCENARIOS[1:]:
+        for label in future_labels:
             scenario = label.removeprefix("2035_")
             try:
                 new_mix = composition.predict_composition_trend(
@@ -442,15 +568,16 @@ def build_distributions(options: BatchOptions, base: pd.DataFrame, cache: Path, 
                     gompertz_fit_end_year=GOMPERTZ_FIT_END_YEAR,
                 )
                 audit = validate_prediction_audit(new_mix, scenario)
-                fits.append({"fsa": fsa, "scenario": scenario, **audit})
                 if not np.isfinite(new_mix.to_numpy()).all() or new_mix.lt(0).any().any():
                     raise ValueError("Invalid new-vehicle composition")
                 np.testing.assert_allclose(new_mix.sum(axis=0), 1.0, atol=1e-9)
                 stock = growth.predict_fleet_over_time(historic_frames, controls, new_mix, fsa, write_outputs=False, scenario=scenario)
+                stock_audit = validate_stock_controls(stock, controls, new_mix, history)
                 target = stock[2035]
                 shares = checked_shares(target.to_dict())
                 result[label]["shares"][fsa] = shares
                 result[label]["fleet_sizes"][fsa] = float(target.sum())
+                fits.append({"fsa": fsa, "scenario": scenario, **audit, **calibration, **stock_audit})
             except (ValueError, KeyError, ZeroDivisionError, OverflowError, AssertionError, RuntimeError) as error:
                 result[label]["fallback_reasons"][fsa] = str(error)
                 diagnostics.append({"fsa": fsa, "scenario": scenario, "reason": str(error)})
@@ -466,10 +593,11 @@ def build_distributions(options: BatchOptions, base: pd.DataFrame, cache: Path, 
     write_json(output, result)
     diagnostics_path = cache / "prediction_diagnostics.json"
     write_json(diagnostics_path, {"forecast_years": [2021, 2040], "scenario_settings": SCN_CONFIGS,
+                                 "scenarios": list(options.scenarios), "fleet_control_basis": FLEET_CONTROL_BASIS,
                                  "prediction_model": PREDICTION_MODEL,
                                  "gompertz_fit_end_year": GOMPERTZ_FIT_END_YEAR,
                                  "fits": fits, "fallbacks": diagnostics})
-    save_stage(marker, key, [output, diagnostics_path])
+    save_stage(marker, distribution_key, [output, diagnostics_path, scope_path])
     return result
 
 
@@ -544,9 +672,18 @@ def write_assigned_vehicles(source: Path, target: Path, assigned: pd.DataFrame) 
     temporary.replace(target)
 
 
-def summarize_emissions(path: Path, personal: set[str], buses: set[str], links: set[str]) -> EmissionSummary:
-    """Aggregate both dimensions in one streaming pass; never retain events."""
+def summarize_emissions(path: Path, personal: set[str], buses: set[str], links: set[str], *,
+                        vehicle_home_fsa: dict[str, str] | None = None,
+                        link_location_fsa: dict[str, str] | None = None) -> EmissionSummary:
+    """Aggregate vehicles, links and optional home/location pairs in one pass."""
     vehicles, roads = defaultdict(lambda: [0.0, 0.0]), defaultdict(lambda: [0.0, 0.0])
+    spatial = vehicle_home_fsa is not None or link_location_fsa is not None
+    if spatial:
+        if vehicle_home_fsa is None or link_location_fsa is None or set(vehicle_home_fsa) != personal or set(link_location_fsa) != links:
+            raise ValueError("Joint aggregation requires complete vehicle-home and link-location maps")
+        if any(not isinstance(f, str) or not f for f in [*vehicle_home_fsa.values(), *link_location_fsa.values()]):
+            raise ValueError("Missing home/location FSA; use UNKNOWN for spatially unmatched records")
+    joint = defaultdict(lambda: [0.0, 0.0])
     counts = Counter()
 
     def handle(event):
@@ -575,10 +712,15 @@ def summarize_emissions(path: Path, personal: set[str], buses: set[str], links: 
         roads[link][component] += value
         if not math.isfinite(vehicles[vehicle][component]) or not math.isfinite(roads[link][component]):
             raise ValueError(f"CO2 accumulation overflow for vehicle {vehicle}, link {link}")
+        if spatial:
+            pair = vehicle_home_fsa[vehicle], link_location_fsa[link]
+            joint[pair][component] += value
+            if not math.isfinite(joint[pair][component]):
+                raise ValueError(f"CO2 accumulation overflow for FSA pair {pair}")
         counts[kind] += 1
 
     scan_xml(path, handle)
-    return EmissionSummary(dict(vehicles), dict(roads), dict(counts))
+    return EmissionSummary(dict(vehicles), dict(roads), dict(counts), dict(joint) if spatial else None)
 
 
 def daily_fsa_results(assigned: pd.DataFrame, emissions: EmissionSummary, fsas: list[str], year: int, scenario: str, seed: int):
@@ -669,11 +811,15 @@ def saved_table_stats(path: Path, expected_rows: int) -> dict[str, int]:
 
 
 def save_run_summary(options: BatchOptions, run_dir: Path, run_key: str, assigned: pd.DataFrame,
-                     emissions: EmissionSummary, links: set[str], fsas: list[str], year: int, scenario: str, seed: int):
+                     emissions: EmissionSummary, links: set[str], fsas: list[str], year: int, scenario: str, seed: int,
+                     *, link_lookup: pd.DataFrame | None = None):
     result, audit = daily_fsa_results(assigned, emissions, fsas, year, scenario, seed)
     roads = daily_link_results(emissions, links, year, scenario, seed)
     totals = validate_daily_results(result, audit, roads)
     files = {"fsa_results.csv": result, "vehicle_results.parquet": audit, "link_results.parquet": roads}
+    if link_lookup is not None:
+        location, joint = daily_spatial_results(emissions.joint_grams, audit, roads, link_lookup, fsas, year, scenario, seed)
+        files.update({"location_fsa_results.csv": location, "home_location_co2.parquet": joint})
     statistics = {}
     for name, frame in files.items():
         path = run_dir / name
@@ -685,7 +831,10 @@ def save_run_summary(options: BatchOptions, run_dir: Path, run_key: str, assigne
         "warm_co2_kg_per_day": math.fsum(audit.warm_co2_kg_per_day),
         "cold_co2_kg_per_day": math.fsum(audit.cold_co2_kg_per_day), "files": statistics,
         "events_input": str(options.events), "vehicles_input": str(options.vehicles), "network_input": str(options.network),
-        "sample_expansion_factor": 1, "annualization": False, "conservation_checks_passed": True})
+        "sample_expansion_factor": 1, "annualization": False, "conservation_checks_passed": True,
+        "spatial_emissions": link_lookup is not None,
+        "spatial_conservation_checks_passed": True if link_lookup is not None else None,
+        "emission_units": "kg/day", "home_attribution": "agent_home_fsa", "location_method": "link_midpoint"})
     save_stage(run_dir / "summary.done.json", run_key,
         [*(run_dir / name for name in files), diagnostics_path, run_dir / "assignments.parquet",
          run_dir / "vehicles.xml.gz", run_dir / "assignment_diagnostics.json", run_dir / "emission_config.xml"],
@@ -706,6 +855,29 @@ def aggregate_replicates(combined: pd.DataFrame) -> pd.DataFrame:
         result[f"{metric}_std"] = groups[metric].std(ddof=1)
         result[f"{metric}_n_valid"] = groups[metric].count()
     return result.reset_index()
+
+
+def write_spatial_batch_results(options: BatchOptions, city: pd.DataFrame):
+    locations, joints = [], []
+    for label in options.scenarios:
+        for seed in options.seeds:
+            run = options.output_dir / label / f"seed{seed}"
+            locations.append(pd.read_csv(run / "location_fsa_results.csv"))
+            joints.append(pd.read_parquet(run / "home_location_co2.parquet"))
+    location, joint = pd.concat(locations, ignore_index=True), pd.concat(joints, ignore_index=True)
+    tables = ((location, ["fsa"], "location_fsa_results_all_seeds.csv", "location_fsa_results_seed_statistics.csv"),
+              (joint, ["origin_fsa", "emission_fsa"], "home_location_co2_all_seeds.parquet", "home_location_co2_seed_statistics.parquet"))
+    expected = city.set_index(["year", "scenario", "seed"]).total_co2_kg_per_day.sort_index()
+    for frame, dimensions, all_name, stats_name in tables:
+        stats = aggregate_spatial_replicates(frame, dimensions)
+        if not stats.seed_count.eq(len(options.seeds)).all():
+            raise ValueError("Spatial tables have incomplete seed coverage")
+        grouped = frame.groupby(["year", "scenario", "seed"]).co2_kg_per_day.sum().sort_index()
+        if not grouped.index.equals(expected.index):
+            raise ValueError("Spatial run coverage differs from home-FSA results")
+        np.testing.assert_allclose(grouped, expected, rtol=1e-10, atol=1e-6)
+        write_frame(options.output_dir / all_name, frame)
+        write_frame(options.output_dir / stats_name, stats)
 
 
 def write_emission_config(options: BatchOptions, run_dir: Path, assigned_path: Path, seed: int):
@@ -784,10 +956,12 @@ def run_logged(command: list[str], options: BatchOptions, path: Path, *, extra_e
 
 
 def input_manifest(options: BatchOptions):
-    files = [options.events, options.vehicles, options.network, options.fsa_lookup, options.reference_shares,
+    files = [options.events, options.vehicles, options.network, options.fsa_lookup,
              options.bev_shares, options.template, options.emission_module / "pom.xml",
              options.factor_dir / "warm_emission_factor_table0416.csv",
              options.factor_dir / "hbefa_cold_emission_factor_table.csv"]
+    if "2020_REF" in options.scenarios:
+        files.append(options.reference_shares)
     files.extend(options.fsa_shapes.with_suffix(suffix) for suffix in (".shp", ".shx", ".dbf", ".prj"))
     files.extend(options.ownership_dir / f"Personal_McGill_SAAQ_{year}_2024-01-10.csv" for year in range(2013, 2021))
     population_files = sorted(options.population_dir.glob("*_projected_pop.csv"))
@@ -796,6 +970,7 @@ def input_manifest(options: BatchOptions):
     files.extend(population_files)
     files.extend(sorted((options.emission_module / "src/main/java").rglob("*.java")))
     files.extend([Path(__file__), ROOT / "scripts/run_scenario_batch.py", ROOT / "matsim_vehicle_type/config.py",
+                  ROOT / "matsim_vehicle_type/batch_defaults.py", ROOT / "matsim_vehicle_type/spatial_emissions.py",
                   ROOT / "matsim_vehicle_type/fleet/composition.py", ROOT / "matsim_vehicle_type/fleet/growth.py",
                   ROOT / "matsim_vehicle_type/fleet/gompertz_projection.py",
                   ROOT / "matsim_vehicle_type/fleet/main.py", ROOT / "platform_gui/core.py",
@@ -809,12 +984,16 @@ def input_manifest(options: BatchOptions):
             "time_basis": "simulated_day", "scenario_settings": SCN_CONFIGS,
             "forecast_start": 2021, "forecast_end_inclusive": 2040, "city_fsas": sorted(PC_QC),
             "prediction_model": PREDICTION_MODEL, "gompertz_fit_end_year": GOMPERTZ_FIT_END_YEAR,
+            "fleet_control_basis": FLEET_CONTROL_BASIS,
+            "spatial_aggregation": {"location": "link_midpoint", "network_crs": options.coordinates_crs,
+                "shared_boundary_rule": "alphabetically_first_fsa", "unknown_fsa": "UNKNOWN",
+                "joint_units": "kg/day", "joint_zero_combinations": True},
             "emission_aggregation": {"pollutants": ["CO2"], "components": ["warm", "cold"],
                                      "scope": "non_bus", "units": "kg/day", "link_rows": "full_network",
                                      "distance_units": "km/day", "parquet_compression": "snappy"},
             "python_version": sys.version,
             "libraries": {name: importlib.metadata.version(name) for name in
-                          ("numpy", "pandas", "scipy", "geopandas", "shapely", "pyarrow")}}
+                          ("numpy", "pandas", "scipy", "geopandas", "shapely", "pyarrow", "pyproj", "pyogrio")}}
 
 
 def _file_lock(stream, *, unlock: bool = False) -> None:
@@ -852,6 +1031,10 @@ def batch_lock(directory: Path):
 
 
 def run_batch(options: BatchOptions) -> None:
+    if not options.scenarios or len(set(options.scenarios)) != len(options.scenarios) or not set(options.scenarios) <= set(SCENARIOS):
+        raise ValueError("Select distinct supported batch scenarios")
+    if not options.seeds or len(set(options.seeds)) != len(options.seeds) or any(not isinstance(s, int) or s < 0 for s in options.seeds):
+        raise ValueError("Select distinct nonnegative integer seeds")
     with batch_lock(options.output_dir):
         _run_batch(options)
 
@@ -873,13 +1056,15 @@ def _run_batch(options: BatchOptions) -> None:
         raise ValueError("Network link lengths must be finite, nonnegative, and nonempty.")
     links = set(lengths)
     base, buses = prepare_mobility(options, cache, key, lengths)
+    lookup, _ = prepare_link_lookup(options, cache, key, links)
+    link_fsas = dict(zip(lookup.link_id, lookup.emission_fsa))
     distributions = build_distributions(options, base, cache, key)
     fsas = sorted(set(PC_QC) | set(base.fsa) | {"UNKNOWN"})
     if options.stage == "prepare":
         log("Preparation complete; no emission runs requested")
         return
     body_shares = {year: ev_module.read_historical_shares(options.bev_shares, 2020 if year == 2020 else 2024)
-                   for year in (2020, 2035)}
+                   for year in sorted({int(label.split("_", 1)[0]) for label in options.scenarios})}
     frames = []
     build_ready = False
     batch_status = {"fingerprint": key, "scenarios": list(options.scenarios), "seeds": list(options.seeds), "completed": []}
@@ -948,8 +1133,10 @@ def _run_batch(options: BatchOptions) -> None:
                     if not raw_events.is_file() or raw_events.stat().st_size == 0:
                         raise RuntimeError(f"{run_id}: emission module did not write {raw_events}")
                     save_stage(emission_marker, run_key, [raw_events, config])
-                emissions = summarize_emissions(raw_events, set(assigned.vehicle_id), buses, links)
-                result = save_run_summary(options, run_dir, run_key, assigned, emissions, links, fsas, year, scenario, seed)
+                emissions = summarize_emissions(raw_events, set(assigned.vehicle_id), buses, links,
+                    vehicle_home_fsa=dict(zip(assigned.vehicle_id, assigned.fsa)), link_location_fsa=link_fsas)
+                result = save_run_summary(options, run_dir, run_key, assigned, emissions, links, fsas, year, scenario, seed,
+                                          link_lookup=lookup)
                 frames.append(result)
                 batch_status["completed"].append(run_id)
                 write_json(status_path, batch_status)
@@ -971,6 +1158,7 @@ def _run_batch(options: BatchOptions) -> None:
             denominator = city.ev_count.replace(0, np.nan)
             city["co2_kg_per_ev_per_day"] = city.total_co2_kg_per_day / denominator
             city["electricity_kwh_per_ev_per_day"] = city.total_electricity_kwh_per_day / denominator
+            write_spatial_batch_results(options, city)
             write_frame(options.output_dir / "all_fsa_totals_by_seed.csv", city)
             batch_status["state"] = "complete"
         batch_status.pop("current_run", None)
